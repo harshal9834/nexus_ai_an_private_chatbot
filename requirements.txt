@@ -1,0 +1,11 @@
+streamlit
+python-dotenv
+langgraph
+langchain-core
+langchain-groq
+langchain-tavily
+langgraph-checkpoint-sqlite
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
+requests
+pydantic
