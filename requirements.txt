@@ -9,3 +9,4 @@ langgraph-checkpoint-postgres
 psycopg[binary,pool]
 requests
 pydantic
+langchain-mcp-adapters
