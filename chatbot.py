@@ -5,6 +5,9 @@ import requests
 import base64
 import operator
 import uuid
+import asyncio
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 from pathlib import Path
 from typing import TypedDict, Annotated, List
@@ -22,7 +25,7 @@ from langchain_core.messages import (
     SystemMessage
 )
 
-from langchain_core.tools import tool
+from langchain_core.tools import tool, StructuredTool
 from langchain_groq import ChatGroq
 
 from langgraph.graph import StateGraph, START, END, add_messages
@@ -32,6 +35,7 @@ from langgraph.store.base import BaseStore
 from langgraph.prebuilt import ToolNode
 
 from langchain_tavily import TavilySearch
+from langchain_mcp_adapters.client import MultiServerMCPClient
 
 
 # ==========================================
@@ -43,6 +47,11 @@ load_dotenv()
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY")
+
+# Remote MCP server configuration (.env)
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "https://harshalmahajan.fastmcp.app/mcp").strip()
+MCP_TRANSPORT = os.getenv("MCP_TRANSPORT", "streamable_http").strip().lower()
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 
 # PostgreSQL is used for long-term user memories.
 # Example: postgresql://postgres:password@localhost:5432/postgres?sslmode=disable
@@ -241,24 +250,129 @@ def generate_image(prompt: str) -> str:
 
 
 # ==========================================
-# 8. Bind Tools with LLM
+# 8. Connect MCP Server and Load MCP Tools
 # ==========================================
 
-# Normal tools
+def _run_async_safely(coro):
+    """
+    Run an async MCP operation from this synchronous LangGraph backend.
+    If an event loop is already running (for example, in some UI runtimes),
+    execute the coroutine in a separate thread with its own event loop.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
+
+
+def load_mcp_tools():
+    """
+    Connect to the configured remote MCP server and discover its tools.
+    Supported transports depend on the MCP server, commonly:
+      - streamable_http
+      - sse
+    """
+    if not MCP_SERVER_URL:
+        print("MCP_SERVER_URL is not configured. Skipping MCP connection.")
+        return []
+
+    if MCP_TRANSPORT not in {"streamable_http", "sse"}:
+        raise ValueError(
+            "Unsupported MCP_TRANSPORT. Use 'streamable_http' or 'sse'."
+        )
+
+    server_config = {
+        "transport": MCP_TRANSPORT,
+        "url": MCP_SERVER_URL,
+    }
+
+    if MCP_AUTH_TOKEN:
+        server_config["headers"] = {
+            "Authorization": f"Bearer {MCP_AUTH_TOKEN}"
+        }
+
+    try:
+        client = MultiServerMCPClient({"remote_mcp": server_config})
+        discovered_tools = _run_async_safely(client.get_tools())
+
+        sync_mcp_tools = []
+
+        for mcp_tool in discovered_tools:
+            # Prefix MCP tools to avoid naming collisions with local tools.
+            exposed_name = f"mcp_{mcp_tool.name}"
+
+            def make_sync_function(async_tool):
+                def call_mcp_tool(**tool_args):
+                    return _run_async_safely(async_tool.ainvoke(tool_args))
+                return call_mcp_tool
+
+            tool_kwargs = {
+                "func": make_sync_function(mcp_tool),
+                "name": exposed_name,
+                "description": (
+                    f"MCP server tool: {mcp_tool.description or mcp_tool.name}"
+                ),
+            }
+
+            if getattr(mcp_tool, "args_schema", None) is not None:
+                tool_kwargs["args_schema"] = mcp_tool.args_schema
+
+            sync_mcp_tools.append(StructuredTool.from_function(**tool_kwargs))
+
+        print(
+            f"Connected to MCP server. Discovered "
+            f"{len(sync_mcp_tools)} tool(s): "
+            f"{[item.name for item in sync_mcp_tools]}"
+        )
+        return sync_mcp_tools
+
+    except Exception as exc:
+        # Keep the chatbot available, but print the complete nested error.
+        # ExceptionGroup.__str__ only shows a generic TaskGroup message;
+        # the traceback reveals the actual HTTP / transport / auth failure.
+        print("\n========== MCP CONNECTION ERROR ==========", flush=True)
+        print(f"Endpoint: {MCP_SERVER_URL}", flush=True)
+        print(f"Transport: {MCP_TRANSPORT}", flush=True)
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
+
+        if isinstance(exc, BaseExceptionGroup):
+            print("\nNested MCP exceptions:", flush=True)
+            pending = list(exc.exceptions)
+            while pending:
+                nested = pending.pop(0)
+                print(f"- {type(nested).__name__}: {nested}", flush=True)
+                if isinstance(nested, BaseExceptionGroup):
+                    pending.extend(nested.exceptions)
+
+        print("========== END MCP ERROR ==========\n", flush=True)
+        return []
+
+
+mcp_tools = load_mcp_tools()
+
+
+# ==========================================
+# 9. Bind Tools with LLM
+# ==========================================
+
+# Existing local tools + dynamically discovered MCP tools.
 tools = [
     tavily_search,
     get_stock_price,
-    calculator
-]
+    calculator,
+] + mcp_tools
 
-# All tools available to Groq
+# Image generation is routed through its dedicated LangGraph node.
 llm_tools = tools + [generate_image]
 
 llm_with_tools = llm.bind_tools(llm_tools)
 
 
 # ==========================================
-# 9. Define Chatbot State
+# 10. Define Chatbot State
 # ==========================================
 
 class ChatState(TypedDict):
@@ -275,7 +389,7 @@ class ChatState(TypedDict):
 
 
 # ==========================================
-# 10. Define Chat Node
+# 11. Define Chat Node
 # ==========================================
 
 def remember_node(
@@ -396,7 +510,7 @@ def chat_node(
 
 
 # ==========================================
-# 11. Image Generation Node
+# 12. Image Generation Node
 # ==========================================
 
 def image_generation_node(state: ChatState):
@@ -549,7 +663,7 @@ def image_generation_node(state: ChatState):
 
 
 # ==========================================
-# 12. Conditional Routing Function
+# 13. Conditional Routing Function
 # ==========================================
 
 def route_after_chat(state: ChatState):
@@ -574,14 +688,14 @@ def route_after_chat(state: ChatState):
 
 
 # ==========================================
-# 13. Create Tool Node
+# 14. Create Tool Node
 # ==========================================
 
 tool_node = ToolNode(tools)
 
 
 # ==========================================
-# 14. SQLite Connection
+# 15. SQLite Connection
 # ==========================================
 
 conn = sqlite3.connect(
@@ -595,7 +709,7 @@ checkpointer.setup()
 
 
 # ==========================================
-# 15. Build LangGraph Workflow
+# 16. Build LangGraph Workflow
 # ==========================================
 
 graph = StateGraph(ChatState)
@@ -643,7 +757,7 @@ graph.add_edge(
 
 
 # ==========================================
-# 16. Compile Chatbot
+# 17. Compile Chatbot
 # ==========================================
 
 # Keep the PostgresStore connection open for the lifetime of this app.
@@ -669,7 +783,7 @@ chatbot = graph.compile(
 
 
 # ==========================================
-# 17. Retrieve All Conversation Threads
+# 18. Retrieve All Conversation Threads
 # ==========================================
 
 def retrieve_all_threads():
@@ -688,7 +802,7 @@ def retrieve_all_threads():
 
 
 # ==========================================
-# 18. Inspect Long-Term Memories
+# 19. Inspect Long-Term Memories
 # ==========================================
 
 def retrieve_user_memories(user_id: str):
@@ -703,7 +817,7 @@ def retrieve_user_memories(user_id: str):
 
 
 # ==========================================
-# 19. Test Chatbot
+# 20. Test Chatbot
 # ==========================================
 
 if __name__ == "__main__":
@@ -736,7 +850,7 @@ if __name__ == "__main__":
 
 
 # ==========================================
-# 20. Display All Threads
+# 21. Display All Threads
 # ==========================================
 
 print(
